@@ -1,0 +1,141 @@
+plugins {
+    alias(libs.plugins.android.application)
+}
+
+android {
+    namespace 'com.android.pinehookdemo'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.android.pinehookdemo"
+        minSdk 29
+        targetSdk 34
+        versionCode 1
+        versionName "1.0"
+
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+    externalNativeBuild {
+        cmake {
+            path file('src/main/cpp/CMakeLists.txt')
+            version '3.22.1'
+        }
+    }
+    buildFeatures {
+        viewBinding true
+    }
+}
+
+dependencies {
+
+    implementation libs.appcompat
+    implementation libs.material
+    implementation libs.constraintlayout
+    testImplementation libs.junit
+    androidTestImplementation libs.ext.junit
+    androidTestImplementation libs.espresso.core
+    implementation(name: 'core-release', ext: 'aar')
+}
+
+// 生成用于Zygisk注入的dex文件
+task generateHookDex {
+    dependsOn 'assembleDebug'
+
+    doLast {
+        def outputDir = file("${buildDir}/outputs/hook-dex")
+        outputDir.mkdirs()
+
+        def dexOutput = new File(outputDir, "hook.dex")
+        def jarOutput = new File(outputDir, "hook-classes.jar")
+
+        // 收集所有需要打包的class文件
+        def classesDir = file("${buildDir}/intermediates/javac/debug/compileDebugJavaWithJavac/classes")
+        def hookPackageDir = new File(classesDir, "com/hook")
+
+        if (!hookPackageDir.exists()) {
+            throw new GradleException("Hook classes not found at: ${hookPackageDir}")
+        }
+
+        // 创建临时jar文件，包含hook代码
+        ant.jar(destfile: jarOutput) {
+            fileset(dir: classesDir) {
+                include(name: "com/hook/**/*.class")
+            }
+        }
+
+        // 收集Pine框架依赖 - 从本地aar文件提取classes.jar
+        def pineAar = file("${projectDir}/libs/core-release.aar")
+        if (!pineAar.exists()) {
+            throw new GradleException("Pine framework aar not found at: ${pineAar}")
+        }
+
+        // 解压aar文件获取classes.jar
+        def tempDir = file("${buildDir}/tmp/pine-extract")
+        tempDir.mkdirs()
+        def pineJar = new File(tempDir, "classes.jar")
+
+        // 使用Gradle的zipTree解压aar
+        copy {
+            from zipTree(pineAar)
+            into tempDir
+            include 'classes.jar'
+        }
+
+        if (!pineJar.exists()) {
+            throw new GradleException("classes.jar not found in Pine aar")
+        }
+
+        println "Pine aar: ${pineAar}"
+        println "Pine jar extracted: ${pineJar}"
+        println "Hook jar: ${jarOutput}"
+
+        // 使用d8工具将jar转换为dex
+        def d8Path = "${android.sdkDirectory}/build-tools/${android.buildToolsVersion}/d8"
+        if (org.gradle.internal.os.OperatingSystem.current().isWindows()) {
+            d8Path = d8Path + ".bat"
+        }
+
+        def d8Command = [
+            d8Path,
+            '--lib', "${android.sdkDirectory}/platforms/${android.compileSdkVersion}/android.jar",
+            '--output', outputDir.absolutePath,
+            '--min-api', android.defaultConfig.minSdk.toString(),
+            jarOutput.absolutePath,
+            pineJar.absolutePath
+        ]
+
+        println "Executing d8: ${d8Command.join(' ')}"
+
+        def process = d8Command.execute()
+        process.waitFor()
+
+        if (process.exitValue() != 0) {
+            println "d8 stdout: ${process.inputStream.text}"
+            println "d8 stderr: ${process.errorStream.text}"
+            throw new GradleException("d8 compilation failed")
+        }
+
+        // d8默认输出为classes.dex，重命名为hook.dex
+        def defaultDex = new File(outputDir, "classes.dex")
+        if (defaultDex.exists()) {
+            defaultDex.renameTo(dexOutput)
+            println "✓ Hook dex generated successfully: ${dexOutput}"
+            println "✓ File size: ${dexOutput.length() / 1024} KB"
+        } else {
+            throw new GradleException("DEX file not generated")
+        }
+
+        // 清理临时jar文件
+        jarOutput.delete()
+    }
+}
